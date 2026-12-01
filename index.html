@@ -142,17 +142,27 @@
             padding-bottom: calc(0.65rem + env(safe-area-inset-bottom, 0px));
         }
     </style>
-    <!-- PostHog Analytics (Offline-First & Non-Blocking) -->
+    <!-- Firebase Analytics (100% Hors-Ligne First & Non-Bloquant) -->
     <script>
         (function() {
-            const PH_KEY = 'phc_xHmmLFMiS6r3SPSxTDDVsygsRTUwwbY3GvafdsNGFgb7';
-            const PH_HOST = 'https://us.i.posthog.com';
-            const QUEUE_STORAGE_KEY = 'boutik_ph_offline_queue';
-            let phInitialized = false;
+            const FB_QUEUE_KEY = 'boutik_fb_offline_queue';
+            let fbAnalytics = null;
+            let fbLogEvent = null;
+            let fbInitializing = false;
 
-            function loadOfflineQueue() {
+            const firebaseConfig = {
+                apiKey: "AIzaSyA5hHo_OGnpb5tVeo_Tvovh3KUjLSxgBS8",
+                authDomain: "dion-f4517.firebaseapp.com",
+                projectId: "dion-f4517",
+                storageBucket: "dion-f4517.firebasestorage.app",
+                messagingSenderId: "632905357619",
+                appId: "1:632905357619:web:82127d53271cc312d40646",
+                measurementId: "G-48NM8VWPW9"
+            };
+
+            function loadQueue() {
                 try {
-                    const raw = localStorage.getItem(QUEUE_STORAGE_KEY);
+                    const raw = localStorage.getItem(FB_QUEUE_KEY);
                     const parsed = raw ? JSON.parse(raw) : [];
                     return Array.isArray(parsed) ? parsed : [];
                 } catch (e) {
@@ -160,82 +170,89 @@
                 }
             }
 
-            function saveOfflineQueue(queue) {
+            function saveQueue(queue) {
                 try {
-                    localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(queue.slice(-300)));
+                    localStorage.setItem(FB_QUEUE_KEY, JSON.stringify(queue.slice(-300)));
                 } catch (e) {}
             }
 
-            function initPostHogSDK() {
-                if (phInitialized || !navigator.onLine) return;
+            async function initFirebaseSafely() {
+                if (fbAnalytics || fbInitializing || !navigator.onLine) return;
+                fbInitializing = true;
                 try {
-                    !function(t,e){var o,n,p,r;e.__SV||(window.posthog=e,e._i=[],e.init=function(i,s,a){function g(t,e){var o=e.split(".");2==o.length&&(t=t[o[0]],e=o[1]),t[e]=function(){t.push([e].concat(Array.prototype.slice.call(arguments,0)))}}(p=t.createElement("script")).type="text/javascript",p.crossOrigin="anonymous",p.async=!0,p.onerror=function(){},p.src=s.api_host.replace(".i.posthog.com","-assets.i.posthog.com")+"/static/array.js",(r=t.getElementsByTagName("script")[0]).parentNode.insertBefore(p,r);var u=e;for(void 0!==a?u=e[a]=[]:a="posthog",u.people=u.people||[],u.toString=function(t){var e="posthog";return"posthog"!==a&&(e+="."+a),t||(e+=" (stub)"),e},u.people.toString=function(){return u.toString(1)+".people (stub)"},o="init capture register register_once unregister identify reset".split(" "),n=0;n<o.length;n++)g(u,o[n]);e._i.push([i,s,a])},e.__SV=1)}(document,window.posthog||[]);
-                    window.posthog.init(PH_KEY, {
-                        api_host: PH_HOST,
-                        person_profiles: 'identified_only',
-                        loaded: function() {
-                            flushOfflineAnalyticsQueue();
-                        }
-                    });
-                    phInitialized = true;
-                } catch (e) {}
-            }
-
-            window.flushOfflineAnalyticsQueue = function() {
-                if (!navigator.onLine) return;
-                if (!phInitialized) {
-                    initPostHogSDK();
+                    const [appMod, analyticsMod] = await Promise.all([
+                        import("https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js"),
+                        import("https://www.gstatic.com/firebasejs/13.4.0/firebase-analytics.js")
+                    ]);
+                    const app = appMod.initializeApp(firebaseConfig);
+                    fbAnalytics = analyticsMod.getAnalytics(app);
+                    fbLogEvent = analyticsMod.logEvent;
+                    window.firebaseApp = app;
+                    window.firebaseAnalytics = fbAnalytics;
+                    flushFirebaseQueue();
+                } catch (e) {
+                    // Échec réseau ou bloqueur ignoré silencieusement
+                } finally {
+                    fbInitializing = false;
                 }
-                if (!window.posthog || typeof window.posthog.capture !== 'function') return;
-                const queue = loadOfflineQueue();
+            }
+
+            function flushFirebaseQueue() {
+                if (!navigator.onLine || !fbAnalytics || typeof fbLogEvent !== 'function') return;
+                const queue = loadQueue();
                 if (queue.length === 0) return;
 
                 try {
-                    localStorage.removeItem(QUEUE_STORAGE_KEY);
+                    localStorage.removeItem(FB_QUEUE_KEY);
                 } catch (e) {}
 
                 queue.forEach(item => {
                     try {
-                        window.posthog.capture(item.event, {
-                            ...item.properties,
-                            timestamp: item.timestamp,
+                        fbLogEvent(fbAnalytics, item.name, {
+                            ...item.params,
                             synced_from_offline: true
                         });
                     } catch (e) {}
                 });
-            };
+            }
 
-            window.safeTrackEvent = function(eventName, properties = {}) {
+            window.trackFirebaseEvent = function(eventName, params = {}) {
                 try {
                     const payload = {
-                        ...properties,
+                        ...params,
                         offline_recorded_at: new Date().toISOString()
                     };
-                    if (navigator.onLine) {
-                        if (!phInitialized) initPostHogSDK();
-                        if (window.posthog && typeof window.posthog.capture === 'function') {
-                            window.posthog.capture(eventName, payload);
-                            return;
-                        }
+
+                    if (navigator.onLine && fbAnalytics && typeof fbLogEvent === 'function') {
+                        fbLogEvent(fbAnalytics, eventName, payload);
+                        return;
                     }
-                    // Hors ligne ou SDK indisponible : stockage en file d'attente locale
-                    const queue = loadOfflineQueue();
-                    queue.push({
-                        event: eventName,
-                        properties: payload,
-                        timestamp: new Date().toISOString()
-                    });
-                    saveOfflineQueue(queue);
+
+                    // Hors ligne ou SDK pas encore chargé : mise en file d'attente locale instantanée
+                    const queue = loadQueue();
+                    queue.push({ name: eventName, params: payload });
+                    saveQueue(queue);
+
+                    if (navigator.onLine && !fbInitializing) {
+                        initFirebaseSafely();
+                    }
                 } catch (e) {}
             };
 
             window.addEventListener('online', () => {
-                initPostHogSDK();
-                setTimeout(() => window.flushOfflineAnalyticsQueue(), 1500);
+                if (!fbAnalytics) {
+                    initFirebaseSafely();
+                } else {
+                    flushFirebaseQueue();
+                }
             });
 
             if (navigator.onLine) {
-                initPostHogSDK();
+                if ('requestIdleCallback' in window) {
+                    requestIdleCallback(() => initFirebaseSafely(), { timeout: 2500 });
+                } else {
+                    setTimeout(initFirebaseSafely, 500);
+                }
             }
         })();
     </script>
@@ -397,36 +414,32 @@
 
             <!-- Header Action Controls -->
             <div class="flex items-center gap-1 shrink-0">
-                <button id="btnFullscreen" onclick="trackUsage('Plein Écran'); toggleFullScreen()" class="w-8 h-8 rounded-lg bg-slate-800 border border-slate-700 text-slate-300 hover:text-amber-400 flex items-center justify-center transition" title="Plein Écran">
+                <button id="btnFullscreen" onclick="toggleFullScreen()" class="w-8 h-8 rounded-lg bg-slate-800 border border-slate-700 text-slate-300 hover:text-amber-400 flex items-center justify-center transition" title="Plein Écran">
                     <i id="fullscreenIcon" class="fa-solid fa-expand text-xs"></i>
                 </button>
 
-                <button id="btnToggleDelete" onclick="trackUsage('Bouton Suppression'); toggleDeleteMode()" class="w-8 h-8 rounded-lg bg-slate-800 border border-slate-700 text-slate-300 hover:text-red-400 flex items-center justify-center transition" title="Mode Suppression">
+                <button id="btnToggleDelete" onclick="toggleDeleteMode()" class="w-8 h-8 rounded-lg bg-slate-800 border border-slate-700 text-slate-300 hover:text-red-400 flex items-center justify-center transition" title="Mode Suppression">
                     <i id="deleteIcon" class="fa-solid fa-trash-can text-xs"></i>
                 </button>
 
-                <button id="btnToggleAudio" onclick="trackUsage('Bouton Audio'); toggleAudio()" class="w-8 h-8 rounded-lg bg-slate-800 border border-slate-700 text-slate-300 hover:text-amber-400 flex items-center justify-center transition" title="Son">
+                <button id="btnToggleAudio" onclick="toggleAudio()" class="w-8 h-8 rounded-lg bg-slate-800 border border-slate-700 text-slate-300 hover:text-amber-400 flex items-center justify-center transition" title="Son">
                     <i id="audioIcon" class="fa-solid fa-volume-high text-xs"></i>
                 </button>
 
-                <button onclick="trackUsage('Export WhatsApp'); exportToWhatsApp()" class="w-8 h-8 rounded-lg bg-emerald-600/90 hover:bg-emerald-500 border border-emerald-500 text-white flex items-center justify-center transition" title="Exporter sur WhatsApp">
-                    <i class="fa-brands fa-whatsapp text-sm"></i>
-                </button>
-
-                <button onclick="trackUsage('Carnet de Crédit'); openModal('creditModal')" class="w-8 h-8 rounded-lg bg-slate-800 border border-slate-700 text-slate-300 hover:text-amber-400 flex items-center justify-center relative transition" title="Carnet de Crédit">
+                <button onclick="openModal('creditModal')" class="w-8 h-8 rounded-lg bg-slate-800 border border-slate-700 text-slate-300 hover:text-amber-400 flex items-center justify-center relative transition" title="Carnet de Crédit">
                     <i class="fa-solid fa-book-bookmark text-xs"></i>
                     <span id="creditBadgeCount" class="hidden -top-1 -right-1 absolute bg-red-500 text-white text-[8px] font-black w-3.5 h-3.5 rounded-full flex items-center justify-center">0</span>
                 </button>
 
-                <button onclick="trackUsage('Historique 30j'); openHistoryModal()" class="w-8 h-8 rounded-lg bg-slate-800 border border-slate-700 text-slate-300 hover:text-amber-400 flex items-center justify-center transition" title="Historique">
+                <button onclick="openHistoryModal()" class="w-8 h-8 rounded-lg bg-slate-800 border border-slate-700 text-slate-300 hover:text-amber-400 flex items-center justify-center transition" title="Historique">
                     <i class="fa-solid fa-clock-rotate-left text-xs"></i>
                 </button>
 
-                <button onclick="trackUsage('Menu Langues'); openModal('langModal')" class="w-8 h-8 rounded-lg bg-slate-800 border border-slate-700 text-slate-300 hover:text-amber-400 flex items-center justify-center transition" title="Langues">
+                <button onclick="openModal('langModal')" class="w-8 h-8 rounded-lg bg-slate-800 border border-slate-700 text-slate-300 hover:text-amber-400 flex items-center justify-center transition" title="Langues">
                     <i class="fa-solid fa-globe text-xs"></i>
                 </button>
 
-                <button onclick="trackUsage('Config Cycle'); openModal('cycleModal')" class="w-8 h-8 rounded-lg bg-slate-800 border border-slate-700 text-slate-300 hover:text-amber-400 flex items-center justify-center transition" title="Configuration Cycle">
+                <button onclick="openModal('cycleModal')" class="w-8 h-8 rounded-lg bg-slate-800 border border-slate-700 text-slate-300 hover:text-amber-400 flex items-center justify-center transition" title="Configuration Cycle">
                     <i class="fa-solid fa-sliders text-xs"></i>
                 </button>
             </div>
@@ -721,12 +734,7 @@
                 <h3 class="text-base font-bold text-white flex items-center gap-2">
                     <i class="fa-solid fa-clock-rotate-left text-amber-400"></i> <span data-i18n="historyTitle">Historique (30 derniers jours)</span>
                 </h3>
-                <div class="flex items-center gap-2">
-                    <button onclick="trackUsage('Export WhatsApp Historique'); exportToWhatsApp()" class="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5 transition">
-                        <i class="fa-brands fa-whatsapp"></i> <span data-i18n="exportBtn">Exporter</span>
-                    </button>
-                    <button onclick="closeModal('historyModal')" class="text-slate-400 hover:text-white"><i class="fa-solid fa-xmark text-lg"></i></button>
-                </div>
+                <button onclick="closeModal('historyModal')" class="text-slate-400 hover:text-white"><i class="fa-solid fa-xmark text-lg"></i></button>
             </div>
 
             <div class="bg-slate-800/90 p-2 rounded-xl border border-slate-700 flex items-center justify-between shrink-0">
@@ -777,7 +785,7 @@
 
     <!-- JAVASCRIPT LOGIC -->
     <script>
-        const APP_VERSION = '2.7.0';
+        const APP_VERSION = '2.8.0';
 
         /* --------------------------------------------------
          * 0. BUSINESS PROFILES & DYNAMIC CATEGORIES CONFIGURATION
@@ -1059,7 +1067,7 @@
                 days7: "7 Jours", days14: "14 Jours", days30: "30 Jours",
                 cycleStep2: "2. Bénéfice souhaité par jour (FCFA)", totalCycleGoalLabel: "Objectif total sur le cycle :",
                 resetZeroBtn: "Remise à 0", startCycleBtn: "Démarrer le cycle 🚀",
-                historyTitle: "Historique (30 derniers jours)", exportBtn: "Exporter",
+                historyTitle: "Historique (30 derniers jours)",
                 today: "Aujourd'hui", yesterday: "Hier", daysAgoPrefix: "Il y a ", daysAgoSuffix: " jours",
                 daySalesLabel: "Ventes du jour", dayProfitLabel: "Bénéfice du jour",
                 noSalesDayMsg: "Aucune vente enregistrée pour cette journée.", profitTag: "bénéfice",
@@ -1105,7 +1113,7 @@
                 days7: "Tile 7", days14: "Tile 14", days30: "Tile 30",
                 cycleStep2: "2. Tile kelen tɔnɔ kun (FCFA)", totalCycleGoalLabel: "Waati bɛɛ tɔnɔ kun :",
                 resetZeroBtn: "Lase 0 ma", startCycleBtn: "Baara daminɛ 🚀",
-                historyTitle: "Tariku (Tile 30 tɛmɛnen)", exportBtn: "A ci",
+                historyTitle: "Tariku (Tile 30 tɛmɛnen)",
                 today: "Bi", yesterday: "Kunu", daysAgoPrefix: "A bɛ tile ", daysAgoSuffix: " bɔ",
                 daySalesLabel: "Bi feere", dayProfitLabel: "Bi tɔnɔ",
                 noSalesDayMsg: "Feere si ma kɛ nin tile la.", profitTag: "tɔnɔ",
@@ -1151,7 +1159,7 @@
                 days7: "Rasem 7", days14: "Rasem 14", days30: "Rasem 30",
                 cycleStep2: "2. Daar fâa tɔɔne (FCFA)", totalCycleGoalLabel: "Wakato fâa tɔɔne :",
                 resetZeroBtn: "Lebs 0", startCycleBtn: "Sɩng baara 🚀",
-                historyTitle: "Kibay (Rasem 30)", exportBtn: "Tʋm",
+                historyTitle: "Kibay (Rasem 30)",
                 today: "Rũndã", yesterday: "Zaame", daysAgoPrefix: "Rasem ", daysAgoSuffix: " la woto",
                 daySalesLabel: "Rũndã koosgo", dayProfitLabel: "Rũndã tɔɔne",
                 noSalesDayMsg: "Koosgo ka zĩnd daar kãnga ye.", profitTag: "tɔɔne",
@@ -1197,7 +1205,7 @@
                 days7: "Fan 7", days14: "Fan 14", days30: "Fan 30",
                 cycleStep2: "2. Njariñ li nga bëgg bes bu nekk (FCFA)", totalCycleGoalLabel: "Njariñ lépp ci jamono ji :",
                 resetZeroBtn: "Dellu 0", startCycleBtn: "Tambali 🚀",
-                historyTitle: "Jaara-jaara (30 fan)", exportBtn: "Yónnee",
+                historyTitle: "Jaara-jaara (30 fan)",
                 today: "Tey", yesterday: "Demb", daysAgoPrefix: "Am na ", daysAgoSuffix: " fan",
                 daySalesLabel: "Jaayante tey", dayProfitLabel: "Njariñu tey",
                 noSalesDayMsg: "Amul benn jaayante bes bii.", profitTag: "njariñ",
@@ -1243,7 +1251,7 @@
                 days7: "Balɗe 7", days14: "Balɗe 14", days30: "Balɗe 30",
                 cycleStep2: "2. Ribu njiɗ-ɗaa ñalnde kala (FCFA)", totalCycleGoalLabel: "Ribu sahaa oo fuu :",
                 resetZeroBtn: "Artir 0", startCycleBtn: "Fuɗɗo 🚀",
-                historyTitle: "Taariha (Balɗe 30)", exportBtn: "Neldu",
+                historyTitle: "Taariha (Balɗe 30)",
                 today: "Hande", yesterday: "Haŋki", daysAgoPrefix: "Waɗii balɗe ", daysAgoSuffix: "",
                 daySalesLabel: "Yeeyde hande", dayProfitLabel: "Ribu hande",
                 noSalesDayMsg: "Hay huunde yeeyaaka ndee ñalnde.", profitTag: "ribu",
@@ -1289,7 +1297,7 @@
                 days7: "7 أيام", days14: "14 يوماً", days30: "30 يوماً",
                 cycleStep2: "2. الربح اليومي المستهدف (FCFA)", totalCycleGoalLabel: "الهدف الإجمالي للدورة :",
                 resetZeroBtn: "تصفير", startCycleBtn: "بدء الدورة 🚀",
-                historyTitle: "السجل (آخر 30 يوماً)", exportBtn: "تصدير",
+                historyTitle: "السجل (آخر 30 يوماً)",
                 today: "اليوم", yesterday: "أمس", daysAgoPrefix: "منذ ", daysAgoSuffix: " أيام",
                 daySalesLabel: "مبيعات اليوم", dayProfitLabel: "ربح اليوم",
                 noSalesDayMsg: "لا توجد مبيعات مسجلة لهذا اليوم.", profitTag: "ربح",
@@ -1394,7 +1402,6 @@
             state.businessType = type;
             state.currentCategory = 'all';
             safeStorageSet('boutik_business_type', type);
-            trackUsage('Activité: ' + BUSINESS_PROFILES[type].fullName);
 
             const existingProducts = localStorage.getItem('boutik_products');
             const hasCustomProducts = localStorage.getItem('boutik_products_customized') === 'true';
@@ -1416,7 +1423,7 @@
                 }
             }
 
-            window.safeTrackEvent('choix_activite', {
+            window.trackFirebaseEvent('choix_activite', {
                 activite: type,
                 nom_activite: BUSINESS_PROFILES[type].fullName
             });
@@ -1428,134 +1435,6 @@
             if (isFirstChoice && !state.isConfigured) {
                 openModal('cycleModal');
             }
-        }
-
-        /* --------------------------------------------------
-         * ANALYTICS & TELEMETRY TRACKING
-         * -------------------------------------------------- */
-        let analytics = safeJSONParse('boutik_analytics', {
-            totalScreenSeconds: 0,
-            dailySessions: {},
-            dailyScreenSeconds: {},
-            featureClicks: {}
-        });
-
-        function saveAnalytics() {
-            safeStorageSet('boutik_analytics', JSON.stringify(analytics));
-        }
-
-        function registerDailyVisit() {
-            const today = getTodayISO();
-            analytics.dailySessions[today] = (analytics.dailySessions[today] || 0) + 1;
-            saveAnalytics();
-        }
-
-        function trackUsage(featureName) {
-            analytics.featureClicks[featureName] = (analytics.featureClicks[featureName] || 0) + 1;
-            saveAnalytics();
-            window.safeTrackEvent('action_boutique', {
-                action: featureName,
-                activite: (typeof state !== 'undefined' && state.businessType) ? state.businessType : 'non_defini',
-                langue: typeof currentLang !== 'undefined' ? currentLang : 'fr'
-            });
-        }
-
-        setInterval(() => {
-            if (!document.hidden) {
-                const today = getTodayISO();
-                analytics.totalScreenSeconds = (analytics.totalScreenSeconds || 0) + 1;
-                analytics.dailyScreenSeconds[today] = (analytics.dailyScreenSeconds[today] || 0) + 1;
-                if (analytics.totalScreenSeconds % 5 === 0) {
-                    saveAnalytics();
-                }
-            }
-        }, 1000);
-
-        function formatDuration(totalSeconds) {
-            const hrs = Math.floor(totalSeconds / 3600);
-            const mins = Math.floor((totalSeconds % 3600) / 60);
-            const secs = totalSeconds % 60;
-            if (hrs > 0) return `${hrs}h ${mins}m ${secs}s`;
-            if (mins > 0) return `${mins}m ${secs}s`;
-            return `${secs}s`;
-        }
-
-        /* --------------------------------------------------
-         * WHATSAPP EXPORT FUNCTIONALITY
-         * -------------------------------------------------- */
-        async function exportToWhatsApp() {
-            const today = getTodayISO();
-            const profile = getActiveBusinessProfile();
-            const totalCA = state.transactions.reduce((acc, t) => acc + t.total, 0);
-            const totalProfit = state.transactions.reduce((acc, t) => acc + t.profit, 0);
-            const totalCreditAmount = state.credits.reduce((acc, c) => acc + c.amount, 0);
-
-            const activeDaysCount = Object.keys(analytics.dailySessions).length || 1;
-            const totalSessions = Object.values(analytics.dailySessions).reduce((a, b) => a + b, 0);
-            const avgSessionsPerDay = (totalSessions / activeDaysCount).toFixed(1);
-            const avgScreenPerDay = Math.round(analytics.totalScreenSeconds / activeDaysCount);
-
-            const sortedFeatures = Object.entries(analytics.featureClicks)
-                .sort((a, b) => b[1] - a[1])
-                .slice(0, 8);
-
-            let summaryText = `📊 *BILAN & ANALYSE BOUTIK'GAME - ${today}*\n`;
-            summaryText += `🏪 *Activité:* ${profile.icon} ${profile.fullName}\n`;
-            summaryText += `========================================\n\n`;
-
-            summaryText += `📱 *ANALYSE D'UTILISATION & TEMPS D'ÉCRAN*\n`;
-            summaryText += `• Temps d'écran total : ${formatDuration(analytics.totalScreenSeconds)}\n`;
-            summaryText += `• Temps d'écran aujourd'hui : ${formatDuration(analytics.dailyScreenSeconds[today] || 0)}\n`;
-            summaryText += `• Temps moyen / jour actif : ${formatDuration(avgScreenPerDay)}\n`;
-            summaryText += `• Jours d'utilisation : ${activeDaysCount} jour(s)\n`;
-            summaryText += `• Fréquence d'ouverture : ${avgSessionsPerDay} ouvertures / jour (${totalSessions} au total)\n\n`;
-
-            summaryText += `🏆 *OPTIONS & FONCTIONS LES PLUS UTILISÉES*\n`;
-            if (sortedFeatures.length > 0) {
-                sortedFeatures.forEach(([feat, count], index) => {
-                    summaryText += `${index + 1}. ${feat} : ${count} clic(s)\n`;
-                });
-            } else {
-                summaryText += `• Aucune interaction enregistrée pour le moment\n`;
-            }
-
-            summaryText += `\n----------------------------------------\n`;
-            summaryText += `💰 *Chiffre d'Affaires Encaissé:* ${totalCA.toLocaleString()} FCFA\n`;
-            summaryText += `📈 *Bénéfice Net Encaissé:* ${totalProfit.toLocaleString()} FCFA\n`;
-            summaryText += `🛒 *Ventes Encaissées:* ${state.transactions.length}\n`;
-            summaryText += `📕 *Crédits en Attente (Non comptabilisés):* ${totalCreditAmount.toLocaleString()} FCFA (${state.credits.length} client(s))\n`;
-            summaryText += `----------------------------------------\n\n`;
-
-            summaryText += `📦 *CATALOGUE DE PRODUITS (${state.products.length}):*\n`;
-            state.products.forEach(p => {
-                summaryText += `• ${p.name} [${p.category}] | Prix: ${p.sellPrice} FCFA\n`;
-            });
-            summaryText += `\nGénéré automatiquement via Boutik'Game 🚀`;
-
-            const filename = `Rapport_BoutikGame_${today}.txt`;
-            const blob = new Blob([summaryText], { type: 'text/plain;charset=utf-8' });
-            const file = new File([blob], filename, { type: 'text/plain' });
-
-            if (navigator.canShare && navigator.canShare({ files: [file] })) {
-                try {
-                    await navigator.share({
-                        title: `Rapport BoutikGame ${today}`,
-                        text: `Voici le rapport d'utilisation et bilan Boutik'Game du ${today} :`,
-                        files: [file]
-                    });
-                    return;
-                } catch (err) {}
-            }
-
-            const link = document.createElement('a');
-            link.href = URL.createObjectURL(blob);
-            link.download = filename;
-            document.body.appendChild(link);
-            link.click();
-            document.body.removeChild(link);
-
-            const waUrl = `https://wa.me/?text=${encodeURIComponent(summaryText)}`;
-            window.open(waUrl, '_blank');
         }
 
         /* --------------------------------------------------
@@ -1834,12 +1713,9 @@
 
         document.addEventListener('visibilitychange', () => {
             if (!document.hidden) {
-                registerDailyVisit();
-                if (typeof window.flushOfflineAnalyticsQueue === 'function') window.flushOfflineAnalyticsQueue();
                 checkRemoteUpdate();
                 if (sounds.enabled) sounds.startBackgroundMusic();
             } else {
-                saveAnalytics();
                 sounds.stopBackgroundMusic();
             }
         });
@@ -2116,7 +1992,6 @@
 
         function initApp() {
             cleanLegacyTransactionImages();
-            registerDailyVisit();
             setLanguage(currentLang);
             updateAudioUI();
             renderDynamicCategories();
@@ -2211,7 +2086,6 @@
 
         function openEditProductModal(product) {
             if (!product) return;
-            trackUsage('Modification Article (3s)');
             sounds.playEditReady();
 
             renderDynamicCategories();
@@ -2260,7 +2134,6 @@
             // Add Article Tile
             const addCard = document.createElement('div');
             addCard.onclick = () => {
-                trackUsage('Ajout Article');
                 openAddProductModal();
             };
             addCard.className = 'aspect-square bg-slate-800/60 hover:bg-slate-800 border-2 border-dashed border-amber-500/40 hover:border-amber-400 rounded-2xl flex flex-col items-center justify-center p-2 cursor-pointer text-center group transition active:scale-95';
@@ -2389,13 +2262,12 @@
 
         function addToCart(p, event) {
             sounds.playPop();
-            trackUsage('Ajout Panier');
             if (event) {
                 const x = event.clientX || (event.touches && event.touches[0]?.clientX) || window.innerWidth / 2;
                 const y = event.clientY || (event.touches && event.touches[0]?.clientY) || window.innerHeight / 2;
                 spawnGoldCoins(x, y, p.sellPrice);
             }
-            window.safeTrackEvent('ajout_panier', {
+            window.trackFirebaseEvent('ajout_panier', {
                 article: p.name,
                 categorie: p.category,
                 prix_vente: p.sellPrice,
@@ -2443,7 +2315,7 @@
             state.transactions.unshift(tx);
             saveTransactionsSafely();
 
-            window.safeTrackEvent('vente_encaissee', {
+            window.trackFirebaseEvent('vente_encaissee', {
                 montant_total: total,
                 benefice: profit,
                 nb_articles: items.reduce((acc, i) => acc + (i.qty || 1), 0),
@@ -2523,7 +2395,7 @@
                 });
                 safeStorageSet('boutik_credits', JSON.stringify(state.credits));
 
-                window.safeTrackEvent('vente_credit_notee', {
+                window.trackFirebaseEvent('vente_credit_notee', {
                     montant_total: total,
                     benefice_potentiel: profit,
                     nb_articles: lightItems.reduce((acc, i) => acc + (i.qty || 1), 0),
@@ -2711,8 +2583,6 @@
             const creditEntry = state.credits.find(c => c.id === id);
             if (!creditEntry) return;
 
-            trackUsage('Remboursement Crédit');
-
             // Calculer le bénéfice (compatibilité avec d'anciens crédits sans champ profit)
             const creditProfit = typeof creditEntry.profit === 'number'
                 ? creditEntry.profit
@@ -2821,6 +2691,13 @@
                     ImageVault.saveImage(newProd.id, state.tempImageData);
                 }
                 state.products.unshift(newProd);
+                window.trackFirebaseEvent('nouvel_article', {
+                    categorie: category,
+                    prix_vente: sellPrice,
+                    marge: sellPrice - buyPrice,
+                    avec_photo: Boolean(state.tempImageData),
+                    activite: state.businessType || 'non_defini'
+                });
             }
 
             sounds.playPop();

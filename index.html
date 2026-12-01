@@ -142,12 +142,19 @@
             padding-bottom: calc(0.65rem + env(safe-area-inset-bottom, 0px));
         }
     </style>
-    <!-- Firebase Analytics (100% Hors-Ligne First & Non-Bloquant) -->
+    <!-- Firebase Analytics + Cloud Firestore (100% Hors-Ligne First & Non-Bloquant) -->
     <script>
         (function() {
             const FB_QUEUE_KEY = 'boutik_fb_offline_queue';
+            const FS_QUEUE_KEY = 'boutik_fs_offline_queue';
+            const SHOP_ID_KEY = 'boutik_unique_shop_id';
+            const SHOP_NAME_KEY = 'boutik_custom_shop_name';
+
             let fbAnalytics = null;
             let fbLogEvent = null;
+            let fbSetUserId = null;
+            let fsDb = null;
+            let fsMod = null;
             let fbInitializing = false;
 
             const firebaseConfig = {
@@ -160,9 +167,31 @@
                 measurementId: "G-48NM8VWPW9"
             };
 
-            function loadQueue() {
+            window.getBoutikId = function() {
                 try {
-                    const raw = localStorage.getItem(FB_QUEUE_KEY);
+                    let id = localStorage.getItem(SHOP_ID_KEY);
+                    if (!id) {
+                        const rand = Math.random().toString(36).substring(2, 8).toUpperCase();
+                        id = 'BTK-' + Date.now().toString(36).toUpperCase() + '-' + rand;
+                        localStorage.setItem(SHOP_ID_KEY, id);
+                    }
+                    return id;
+                } catch (e) {
+                    return 'BTK-OFFLINE-TMP';
+                }
+            };
+
+            window.getBoutikName = function() {
+                try {
+                    return localStorage.getItem(SHOP_NAME_KEY) || '';
+                } catch (e) {
+                    return '';
+                }
+            };
+
+            function loadJsonQueue(key) {
+                try {
+                    const raw = localStorage.getItem(key);
                     const parsed = raw ? JSON.parse(raw) : [];
                     return Array.isArray(parsed) ? parsed : [];
                 } catch (e) {
@@ -170,36 +199,141 @@
                 }
             }
 
-            function saveQueue(queue) {
+            function saveJsonQueue(key, queue, maxItems = 400) {
                 try {
-                    localStorage.setItem(FB_QUEUE_KEY, JSON.stringify(queue.slice(-300)));
+                    localStorage.setItem(key, JSON.stringify(queue.slice(-maxItems)));
                 } catch (e) {}
             }
 
+            async function executeFirestoreOp(op) {
+                if (!fsDb || !fsMod) return false;
+                const shopId = window.getBoutikId();
+                const { doc, setDoc, deleteDoc, serverTimestamp } = fsMod;
+                try {
+                    if (op.type === 'shop_profile') {
+                        const ref = doc(fsDb, 'boutiques', shopId);
+                        await setDoc(ref, {
+                            ...op.data,
+                            boutique_id: shopId,
+                            auth_uid: (window.firebaseAuth && window.firebaseAuth.currentUser) ? window.firebaseAuth.currentUser.uid : null,
+                            derniere_activite: serverTimestamp()
+                        }, { merge: true });
+                    } else if (op.type === 'vente') {
+                        const ref = doc(fsDb, 'boutiques', shopId, 'ventes', String(op.docId));
+                        await setDoc(ref, {
+                            ...op.data,
+                            boutique_id: shopId,
+                            synced_at: serverTimestamp()
+                        }, { merge: true });
+                    } else if (op.type === 'credit_upsert') {
+                        const ref = doc(fsDb, 'boutiques', shopId, 'credits', String(op.docId));
+                        await setDoc(ref, {
+                            ...op.data,
+                            boutique_id: shopId,
+                            updated_at: serverTimestamp()
+                        }, { merge: true });
+                    } else if (op.type === 'credit_delete') {
+                        const ref = doc(fsDb, 'boutiques', shopId, 'credits', String(op.docId));
+                        await deleteDoc(ref);
+                    } else if (op.type === 'produit_upsert') {
+                        const ref = doc(fsDb, 'boutiques', shopId, 'produits', String(op.docId));
+                        await setDoc(ref, {
+                            ...op.data,
+                            boutique_id: shopId,
+                            updated_at: serverTimestamp()
+                        }, { merge: true });
+                    } else if (op.type === 'produit_delete') {
+                        const ref = doc(fsDb, 'boutiques', shopId, 'produits', String(op.docId));
+                        await deleteDoc(ref);
+                    }
+                    return true;
+                } catch (e) {
+                    return false;
+                }
+            }
+
+            async function flushFirestoreQueue() {
+                if (!navigator.onLine || !fsDb || !fsMod) return;
+                const queue = loadJsonQueue(FS_QUEUE_KEY);
+                if (queue.length === 0) return;
+
+                const remaining = [];
+                for (let i = 0; i < queue.length; i++) {
+                    const ok = await executeFirestoreOp(queue[i]);
+                    if (!ok) {
+                        remaining.push(...queue.slice(i));
+                        break;
+                    }
+                }
+                saveJsonQueue(FS_QUEUE_KEY, remaining, 500);
+            }
+
+            window.syncToFirestore = function(op) {
+                try {
+                    const queue = loadJsonQueue(FS_QUEUE_KEY);
+                    queue.push({
+                        ...op,
+                        queued_at: new Date().toISOString()
+                    });
+                    saveJsonQueue(FS_QUEUE_KEY, queue, 500);
+
+                    if (navigator.onLine) {
+                        if (fsDb && fsMod) {
+                            flushFirestoreQueue();
+                        } else if (!fbInitializing) {
+                            initFirebaseSafely();
+                        }
+                    }
+                } catch (e) {}
+            };
+
             async function initFirebaseSafely() {
-                if (fbAnalytics || fbInitializing || !navigator.onLine) return;
+                if ((fbAnalytics && fsDb) || fbInitializing || !navigator.onLine) return;
                 fbInitializing = true;
                 try {
-                    const [appMod, analyticsMod] = await Promise.all([
+                    const [appMod, analyticsMod, firestoreMod, authMod] = await Promise.all([
                         import("https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js"),
-                        import("https://www.gstatic.com/firebasejs/13.4.0/firebase-analytics.js")
+                        import("https://www.gstatic.com/firebasejs/13.4.0/firebase-analytics.js"),
+                        import("https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js"),
+                        import("https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js")
                     ]);
                     const app = appMod.initializeApp(firebaseConfig);
-                    fbAnalytics = analyticsMod.getAnalytics(app);
-                    fbLogEvent = analyticsMod.logEvent;
                     window.firebaseApp = app;
-                    window.firebaseAnalytics = fbAnalytics;
-                    flushFirebaseQueue();
+
+                    try {
+                        const auth = authMod.getAuth(app);
+                        window.firebaseAuth = auth;
+                        if (!auth.currentUser) {
+                            await authMod.signInAnonymously(auth);
+                        }
+                    } catch (e) {}
+
+                    try {
+                        fbAnalytics = analyticsMod.getAnalytics(app);
+                        fbLogEvent = analyticsMod.logEvent;
+                        fbSetUserId = analyticsMod.setUserId;
+                        window.firebaseAnalytics = fbAnalytics;
+                        if (typeof fbSetUserId === 'function') {
+                            fbSetUserId(fbAnalytics, window.getBoutikId());
+                        }
+                        flushAnalyticsQueue();
+                    } catch (e) {}
+
+                    try {
+                        fsDb = firestoreMod.getFirestore(app);
+                        fsMod = firestoreMod;
+                        window.firebaseDb = fsDb;
+                        await flushFirestoreQueue();
+                    } catch (e) {}
                 } catch (e) {
-                    // Échec réseau ou bloqueur ignoré silencieusement
                 } finally {
                     fbInitializing = false;
                 }
             }
 
-            function flushFirebaseQueue() {
+            function flushAnalyticsQueue() {
                 if (!navigator.onLine || !fbAnalytics || typeof fbLogEvent !== 'function') return;
-                const queue = loadQueue();
+                const queue = loadJsonQueue(FB_QUEUE_KEY);
                 if (queue.length === 0) return;
 
                 try {
@@ -210,6 +344,7 @@
                     try {
                         fbLogEvent(fbAnalytics, item.name, {
                             ...item.params,
+                            boutique_id: window.getBoutikId(),
                             synced_from_offline: true
                         });
                     } catch (e) {}
@@ -220,6 +355,7 @@
                 try {
                     const payload = {
                         ...params,
+                        boutique_id: window.getBoutikId(),
                         offline_recorded_at: new Date().toISOString()
                     };
 
@@ -228,10 +364,9 @@
                         return;
                     }
 
-                    // Hors ligne ou SDK pas encore chargé : mise en file d'attente locale instantanée
-                    const queue = loadQueue();
+                    const queue = loadJsonQueue(FB_QUEUE_KEY);
                     queue.push({ name: eventName, params: payload });
-                    saveQueue(queue);
+                    saveJsonQueue(FB_QUEUE_KEY, queue, 300);
 
                     if (navigator.onLine && !fbInitializing) {
                         initFirebaseSafely();
@@ -240,10 +375,11 @@
             };
 
             window.addEventListener('online', () => {
-                if (!fbAnalytics) {
+                if (!fbAnalytics || !fsDb) {
                     initFirebaseSafely();
                 } else {
-                    flushFirebaseQueue();
+                    flushAnalyticsQueue();
+                    flushFirestoreQueue();
                 }
             });
 
@@ -273,8 +409,15 @@
                 <p data-i18n="chooseBusinessSub" class="text-xs text-slate-400">Vos rayons et catégories de produits s'adapteront automatiquement.</p>
             </div>
 
+            <div class="bg-slate-800/70 border border-slate-700 rounded-2xl p-3 space-y-1.5">
+                <div class="flex items-center justify-between">
+                    <label for="shopNameInput" class="text-[10px] font-bold text-amber-400 uppercase tracking-wider">Nom de votre boutique (Optionnel)</label>
+                    <span id="modalShopIdDisplay" class="text-[9px] font-mono text-slate-400">ID: ---</span>
+                </div>
+                <input type="text" id="shopNameInput" placeholder="Ex: Chez Awa, Boutik Diallo..." oninput="saveCustomShopName(this.value)" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs font-semibold text-white focus:outline-none focus:border-amber-500">
+            </div>
+
             <div class="space-y-2.5">
-                <!-- Option 1: Alimentation / Épicerie -->
                 <button onclick="selectBusinessType('alimentation')" id="bizCard_alimentation" class="w-full p-3.5 rounded-2xl bg-slate-800/90 hover:bg-slate-800 border-2 border-slate-700 hover:border-amber-400 text-left flex items-center gap-3.5 transition active:scale-[0.98] group">
                     <div class="w-12 h-12 rounded-2xl bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-center text-2xl shrink-0 group-hover:scale-110 transition">
                         🛒
@@ -286,7 +429,6 @@
                     <i class="fa-solid fa-chevron-right text-slate-500 group-hover:text-amber-400 text-xs"></i>
                 </button>
 
-                <!-- Option 2: Mode, Chaussures & Parfums -->
                 <button onclick="selectBusinessType('mode')" id="bizCard_mode" class="w-full p-3.5 rounded-2xl bg-slate-800/90 hover:bg-slate-800 border-2 border-slate-700 hover:border-amber-400 text-left flex items-center gap-3.5 transition active:scale-[0.98] group">
                     <div class="w-12 h-12 rounded-2xl bg-pink-500/15 border border-pink-500/40 flex items-center justify-center text-2xl shrink-0 group-hover:scale-110 transition">
                         👠
@@ -298,7 +440,6 @@
                     <i class="fa-solid fa-chevron-right text-slate-500 group-hover:text-amber-400 text-xs"></i>
                 </button>
 
-                <!-- Option 3: Quincaillerie & Outillage -->
                 <button onclick="selectBusinessType('quincaillerie')" id="bizCard_quincaillerie" class="w-full p-3.5 rounded-2xl bg-slate-800/90 hover:bg-slate-800 border-2 border-slate-700 hover:border-amber-400 text-left flex items-center gap-3.5 transition active:scale-[0.98] group">
                     <div class="w-12 h-12 rounded-2xl bg-amber-500/15 border border-amber-500/40 flex items-center justify-center text-2xl shrink-0 group-hover:scale-110 transition">
                         🛠️
@@ -351,8 +492,6 @@
     <!-- Header Section -->
     <header class="safe-header bg-slate-900/95 border-b border-slate-800 px-2.5 pb-1.5 shrink-0 z-30">
         <div class="max-w-7xl mx-auto flex items-center justify-between gap-1.5">
-            
-            <!-- Custom Imported Icon SVG + Title + Level Badge -->
             <div class="flex items-center gap-2 min-w-0">
                 <div class="w-9 h-9 rounded-xl overflow-hidden shadow-md shadow-amber-500/20 border border-amber-500/40 shrink-0 bg-[#12294d]">
                     <svg id="brandLogoSvg" viewBox="0 0 512 512" class="w-full h-full" xmlns="http://www.w3.org/2000/svg">
@@ -412,7 +551,6 @@
                 </div>
             </div>
 
-            <!-- Header Action Controls -->
             <div class="flex items-center gap-1 shrink-0">
                 <button id="btnFullscreen" onclick="toggleFullScreen()" class="w-8 h-8 rounded-lg bg-slate-800 border border-slate-700 text-slate-300 hover:text-amber-400 flex items-center justify-center transition" title="Plein Écran">
                     <i id="fullscreenIcon" class="fa-solid fa-expand text-xs"></i>
@@ -480,7 +618,6 @@
     <!-- Dynamic Sticky Category Tabs Bar -->
     <nav class="bg-slate-950/95 border-b border-slate-800/80 px-2 py-1.5 shrink-0 z-20">
         <div id="categoryNavContainer" class="max-w-7xl mx-auto flex items-center gap-1.5 overflow-x-auto custom-scrollbar text-[11px] font-semibold">
-            <!-- Rendered dynamically according to selected Business Type -->
         </div>
     </nav>
 
@@ -488,7 +625,6 @@
     <main class="flex-1 overflow-y-auto px-2 pt-2 pb-36 custom-scrollbar">
         <div class="max-w-7xl mx-auto">
             <div id="productGrid" class="grid grid-cols-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-1.5 sm:gap-2.5">
-                <!-- Dynamically rendered product tiles -->
             </div>
         </div>
     </main>
@@ -497,7 +633,6 @@
     <footer class="safe-footer fixed bottom-0 inset-x-0 bg-slate-900/98 backdrop-blur-md border-t-2 border-slate-800 px-2.5 pt-2 z-40 shadow-[0_-10px_30px_rgba(0,0,0,0.75)]">
         <div class="max-w-7xl mx-auto space-y-2">
             <div id="cartDrawerContent" class="hidden max-h-44 overflow-y-auto custom-scrollbar divide-y divide-slate-800 border-b border-slate-800 pb-1.5">
-                <!-- Cart items rendered dynamically -->
             </div>
 
             <button onclick="toggleCartDrawer()" class="w-full flex items-center justify-between bg-slate-800/90 hover:bg-slate-800 active:scale-[0.99] border border-slate-700 px-3 py-1.5 rounded-xl transition">
@@ -551,7 +686,6 @@
             <form id="formAddProduct" onsubmit="handleSaveProduct(event)" class="p-4 space-y-3.5 overflow-y-auto custom-scrollbar">
                 <input type="hidden" id="editProductId" value="">
 
-                <!-- Interactive Photo Studio Box -->
                 <div onclick="document.getElementById('prodImageInput').click()" class="relative group cursor-pointer rounded-2xl border-2 border-dashed border-amber-500/50 hover:border-amber-400 bg-slate-950/80 p-3 flex items-center gap-3.5 transition">
                     <div class="relative w-20 h-20 rounded-xl overflow-hidden bg-slate-800 border border-slate-700 shrink-0 shadow-md">
                         <img id="prodImagePreview" src="https://placehold.co/500x500/1e293b/f59e0b?text=Photo" class="w-full h-full object-cover">
@@ -570,7 +704,6 @@
                     <input type="file" id="prodImageInput" accept="image/*" capture="environment" onchange="processProductImage(event)" class="hidden">
                 </div>
 
-                <!-- Product Name & Dynamic Category -->
                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                         <label data-i18n="prodNameLabel" class="block text-[11px] font-bold text-slate-300 uppercase tracking-wider mb-1">Nom de l'article</label>
@@ -580,12 +713,10 @@
                     <div>
                         <label data-i18n="prodCatLabel" class="block text-[11px] font-bold text-slate-300 uppercase tracking-wider mb-1">Rayon / Catégorie</label>
                         <select id="prodCategory" class="w-full bg-slate-800/90 border border-slate-700 rounded-xl px-3 py-2.5 text-xs font-semibold text-white focus:outline-none focus:border-amber-500">
-                            <!-- Dynamically populated according to businessType -->
                         </select>
                     </div>
                 </div>
 
-                <!-- Pricing & Live Margin Card -->
                 <div class="bg-slate-800/50 border border-slate-700/80 rounded-2xl p-3 space-y-2.5">
                     <div class="grid grid-cols-2 gap-3">
                         <div>
@@ -689,13 +820,13 @@
                 <button id="btnCloseCycleModal" onclick="closeModal('cycleModal')" class="text-slate-400 hover:text-white"><i class="fa-solid fa-xmark text-lg"></i></button>
             </div>
 
-            <!-- Changer le type de commerce -->
             <div class="bg-slate-800/70 border border-slate-700 rounded-xl p-3 flex items-center justify-between">
-                <div>
+                <div class="min-w-0">
                     <span class="text-[10px] font-bold text-slate-400 uppercase block">Type de commerce actif</span>
-                    <span id="cycleModalBusinessName" class="text-xs font-black text-amber-400">🛒 Alimentation & Épicerie</span>
+                    <span id="cycleModalBusinessName" class="text-xs font-black text-amber-400 block truncate">🛒 Alimentation & Épicerie</span>
+                    <span id="cycleModalShopId" class="text-[9px] font-mono text-slate-400 block mt-0.5">ID Cloud : ---</span>
                 </div>
-                <button type="button" onclick="closeModal('cycleModal'); openModal('businessTypeModal');" class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-amber-500 hover:text-slate-950 text-xs font-bold transition">
+                <button type="button" onclick="closeModal('cycleModal'); openModal('businessTypeModal');" class="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-amber-500 hover:text-slate-950 text-xs font-bold transition shrink-0">
                     Changer
                 </button>
             </div>
@@ -785,11 +916,8 @@
 
     <!-- JAVASCRIPT LOGIC -->
     <script>
-        const APP_VERSION = '2.8.0';
+        const APP_VERSION = '2.9.1';
 
-        /* --------------------------------------------------
-         * 0. BUSINESS PROFILES & DYNAMIC CATEGORIES CONFIGURATION
-         * -------------------------------------------------- */
         const BUSINESS_PROFILES = {
             alimentation: {
                 id: 'alimentation',
@@ -858,9 +986,6 @@
             }
         };
 
-        /* --------------------------------------------------
-         * STORAGE & DATE HELPERS
-         * -------------------------------------------------- */
         function safeJSONParse(key, fallback) {
             try {
                 const raw = localStorage.getItem(key);
@@ -892,9 +1017,6 @@
             return formatLocalDateISO(new Date());
         }
 
-        /* --------------------------------------------------
-         * INDEXEDDB PHOTO VAULT
-         * -------------------------------------------------- */
         const ImageVault = {
             dbName: 'BoutikGameDB',
             storeName: 'product_images',
@@ -1024,9 +1146,6 @@
             } catch (e) {}
         }
 
-        /* --------------------------------------------------
-         * 1. MULTILINGUAL I18N DICTIONARY
-         * -------------------------------------------------- */
         const i18n = {
             fr: {
                 chooseBusinessTitle: "Quel type de commerce gérez-vous ?",
@@ -1327,9 +1446,6 @@
             if (typeof updateKPIs === 'function') updateKPIs(false);
         }
 
-        /* --------------------------------------------------
-         * DYNAMIC BUSINESS CATEGORY RENDERER
-         * -------------------------------------------------- */
         function getActiveBusinessProfile() {
             const type = state.businessType && BUSINESS_PROFILES[state.businessType] ? state.businessType : 'alimentation';
             return BUSINESS_PROFILES[type];
@@ -1396,6 +1512,56 @@
             });
         }
 
+        function saveCustomShopName(val) {
+            const cleaned = (val || '').trim();
+            safeStorageSet('boutik_custom_shop_name', cleaned);
+            syncShopProfileToFirestore();
+        }
+
+        function syncShopProfileToFirestore() {
+            const profile = getActiveBusinessProfile();
+            const totalCA = state.transactions.reduce((acc, t) => acc + t.total, 0);
+            const totalProfit = state.transactions.reduce((acc, t) => acc + t.profit, 0);
+            const totalCredits = state.credits.reduce((acc, c) => acc + c.amount, 0);
+
+            window.syncToFirestore({
+                type: 'shop_profile',
+                data: {
+                    nom_boutique: window.getBoutikName() || ('Boutique ' + profile.shortName),
+                    activite_id: profile.id,
+                    activite_nom: profile.fullName,
+                    langue: currentLang,
+                    niveau_boutique: state.shopLevel,
+                    serie_jours_reussis: state.dailyStreak,
+                    objectif_journalier_fcfa: state.dailyProfitGoal,
+                    duree_cycle_jours: state.cycleDays,
+                    ca_total_fcfa: totalCA,
+                    benefice_total_fcfa: totalProfit,
+                    credits_en_cours_fcfa: totalCredits,
+                    nb_ventes_encaissees: state.transactions.length,
+                    nb_produits_catalogue: state.products.length
+                }
+            });
+        }
+
+        function syncInitialCatalogToFirestore() {
+            if (!Array.isArray(state.products)) return;
+            state.products.forEach(p => {
+                window.syncToFirestore({
+                    type: 'produit_upsert',
+                    docId: p.id,
+                    data: {
+                        id: p.id,
+                        nom: p.name,
+                        categorie: p.category,
+                        prix_achat: p.buyPrice,
+                        prix_vente: p.sellPrice,
+                        marge: p.sellPrice - p.buyPrice
+                    }
+                });
+            });
+        }
+
         function selectBusinessType(type) {
             if (!BUSINESS_PROFILES[type]) return;
             const isFirstChoice = !state.businessType;
@@ -1427,6 +1593,8 @@
                 activite: type,
                 nom_activite: BUSINESS_PROFILES[type].fullName
             });
+            syncShopProfileToFirestore();
+            syncInitialCatalogToFirestore();
             sounds.playPop();
             closeModal('businessTypeModal');
             renderDynamicCategories();
@@ -1437,9 +1605,6 @@
             }
         }
 
-        /* --------------------------------------------------
-         * 2. WEB AUDIO API SYNTHESIZED SOUND ENGINE
-         * -------------------------------------------------- */
         class SoundEngine {
             constructor() {
                 this.ctx = null;
@@ -1738,9 +1903,6 @@
             }
         }
 
-        /* --------------------------------------------------
-         * 3. INITIAL SEED DATA & STATE
-         * -------------------------------------------------- */
         function loadInitialProducts() {
             const savedBiz = localStorage.getItem('boutik_business_type') || 'alimentation';
             const fallbackProducts = BUSINESS_PROFILES[savedBiz]?.defaultProducts || BUSINESS_PROFILES.alimentation.defaultProducts;
@@ -1954,9 +2116,6 @@
             } catch (e) {}
         }
 
-        /* --------------------------------------------------
-         * 4. APP LOGIC, MODALS & CORE FUNCTIONS
-         * -------------------------------------------------- */
         function cleanLegacyTransactionImages() {
             if (!Array.isArray(state.transactions)) return;
             let modified = false;
@@ -2001,6 +2160,19 @@
             renderCredits();
             renderHistory();
             updateKPIs(false);
+
+            const shopId = window.getBoutikId();
+            const shopName = window.getBoutikName();
+            const shopInput = document.getElementById('shopNameInput');
+            const modalIdEl = document.getElementById('modalShopIdDisplay');
+            const cycleIdEl = document.getElementById('cycleModalShopId');
+            if (shopInput && shopName) shopInput.value = shopName;
+            if (modalIdEl) modalIdEl.innerText = 'ID: ' + shopId;
+            if (cycleIdEl) cycleIdEl.innerText = 'ID Cloud : ' + shopId;
+
+            if (state.businessType) {
+                syncShopProfileToFirestore();
+            }
 
             if (!state.businessType) {
                 openModal('businessTypeModal');
@@ -2060,9 +2232,6 @@
             renderProducts();
         }
 
-        /* --------------------------------------------------
-         * OPEN ADD / EDIT PRODUCT MODAL (LONG PRESS 3s)
-         * -------------------------------------------------- */
         function openAddProductModal() {
             document.getElementById('editProductId').value = '';
             document.getElementById('formAddProduct').reset();
@@ -2131,7 +2300,6 @@
             if (!grid) return;
             grid.innerHTML = '';
 
-            // Add Article Tile
             const addCard = document.createElement('div');
             addCard.onclick = () => {
                 openAddProductModal();
@@ -2291,14 +2459,12 @@
             ImageVault.deleteImage(id);
             safeStorageSet('boutik_products_customized', 'true');
             saveProductsSafely();
+            window.syncToFirestore({ type: 'produit_delete', docId: id });
+            syncShopProfileToFirestore();
             renderProducts();
             renderCart();
         }
 
-        /* --------------------------------------------------
-         * COMPTABILISATION DES VENTES ET CRÉDITS
-         * (Les crédits sont comptabilisés uniquement au paiement)
-         * -------------------------------------------------- */
         function recordSettledTransaction(items, total, profit, type, customerName) {
             const today = getTodayISO();
             const tx = {
@@ -2322,6 +2488,23 @@
                 mode_paiement: type,
                 activite: state.businessType || 'non_defini',
                 niveau_boutique: state.shopLevel
+            });
+
+            window.syncToFirestore({
+                type: 'vente',
+                docId: tx.id,
+                data: {
+                    id: tx.id,
+                    date: tx.date,
+                    heure: tx.timestamp,
+                    montant_total: tx.total,
+                    benefice: tx.profit,
+                    mode_paiement: tx.type,
+                    client: tx.customer,
+                    articles: tx.items,
+                    activite: state.businessType || 'non_defini',
+                    nom_boutique: window.getBoutikName() || ''
+                }
             });
 
             const todayProfit = state.transactions
@@ -2350,6 +2533,7 @@
 
             updateKPIs();
             renderHistory();
+            syncShopProfileToFirestore();
 
             try {
                 sounds.playCashChime();
@@ -2384,16 +2568,31 @@
             }));
 
             if (type === 'credit') {
-                // Inscrire uniquement au Carnet de Crédit sans comptabiliser en caisse tant que non payé
-                state.credits.unshift({
+                const newCreditObj = {
                     id: Date.now().toString(),
                     customer: customerName || 'Client Anonyme',
                     amount: total,
                     profit: profit,
                     date: today,
                     items: lightItems
-                });
+                };
+                state.credits.unshift(newCreditObj);
                 safeStorageSet('boutik_credits', JSON.stringify(state.credits));
+
+                window.syncToFirestore({
+                    type: 'credit_upsert',
+                    docId: newCreditObj.id,
+                    data: {
+                        id: newCreditObj.id,
+                        client: newCreditObj.customer,
+                        montant: newCreditObj.amount,
+                        benefice_potentiel: newCreditObj.profit,
+                        date: newCreditObj.date,
+                        articles: newCreditObj.items,
+                        statut: 'en_attente'
+                    }
+                });
+                syncShopProfileToFirestore();
 
                 window.trackFirebaseEvent('vente_credit_notee', {
                     montant_total: total,
@@ -2414,7 +2613,6 @@
                 return;
             }
 
-            // Vente au comptant : encaissement et comptabilisation immédiate
             state.cart = [];
             renderCart();
             renderProducts();
@@ -2583,22 +2781,19 @@
             const creditEntry = state.credits.find(c => c.id === id);
             if (!creditEntry) return;
 
-            // Calculer le bénéfice (compatibilité avec d'anciens crédits sans champ profit)
             const creditProfit = typeof creditEntry.profit === 'number'
                 ? creditEntry.profit
                 : (creditEntry.items || []).reduce((acc, item) => acc + (((item.sellPrice || 0) - (item.buyPrice || 0)) * (item.qty || 1)), 0);
 
-            // Retirer la dette du carnet de crédit
             state.credits = state.credits.filter(c => c.id !== id);
             safeStorageSet('boutik_credits', JSON.stringify(state.credits));
+            window.syncToFirestore({ type: 'credit_delete', docId: id });
             renderCredits();
 
-            // Fermer le carnet si plus aucune dette en cours pour bien voir l'encaissement
             if (state.credits.length === 0) {
                 closeModal('creditModal');
             }
 
-            // Comptabiliser officiellement la vente et le bénéfice au moment du paiement
             recordSettledTransaction(
                 creditEntry.items || [],
                 creditEntry.amount,
@@ -2670,6 +2865,18 @@
                     if (state.tempImageData && state.tempImageData.startsWith('data:image')) {
                         ImageVault.saveImage(editId, state.tempImageData);
                     }
+                    window.syncToFirestore({
+                        type: 'produit_upsert',
+                        docId: editId,
+                        data: {
+                            id: editId,
+                            nom: name,
+                            categorie: category,
+                            prix_achat: buyPrice,
+                            prix_vente: sellPrice,
+                            marge: sellPrice - buyPrice
+                        }
+                    });
                     const cartItem = state.cart.find(c => c.id === editId);
                     if (cartItem) {
                         cartItem.name = name;
@@ -2698,6 +2905,19 @@
                     avec_photo: Boolean(state.tempImageData),
                     activite: state.businessType || 'non_defini'
                 });
+                window.syncToFirestore({
+                    type: 'produit_upsert',
+                    docId: newProd.id,
+                    data: {
+                        id: newProd.id,
+                        nom: newProd.name,
+                        categorie: newProd.category,
+                        prix_achat: newProd.buyPrice,
+                        prix_vente: newProd.sellPrice,
+                        marge: newProd.sellPrice - newProd.buyPrice
+                    }
+                });
+                syncShopProfileToFirestore();
             }
 
             sounds.playPop();
@@ -2741,6 +2961,7 @@
 
             closeModal('cycleModal');
             updateKPIs();
+            syncShopProfileToFirestore();
         }
 
         function resetCycle() {
